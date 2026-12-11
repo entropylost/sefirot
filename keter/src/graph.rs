@@ -268,7 +268,7 @@ impl<'a> ComputeGraph<'a> {
                 assert_eq!(cuEventRecord(end, stream), 0);
                 assert_eq!(cuEventSynchronize(end), 0);
                 assert_eq!(
-                    cuEventElapsedTime(&mut elapsed_time as *mut f32, start, end),
+                    cuEventElapsedTime_v2(&mut elapsed_time as *mut f32, start, end),
                     0
                 );
             }
