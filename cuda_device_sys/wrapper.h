@@ -1,1 +1,1 @@
-#include "/usr/local/cuda/include/cuda.h"
+#include <cuda.h>

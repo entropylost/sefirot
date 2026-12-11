@@ -292,10 +292,10 @@ impl<'a> ComputeGraph<'a> {
         for (name, time) in timings {
             let start = std::time::Instant::now();
             let _guard = tracing::info_span!("command", name).entered();
-            while start.elapsed().as_millis_f32() < time {
+            while start.elapsed().as_secs_f32() * 1000.0 < time {
                 std::hint::spin_loop();
             }
-            let dt = start.elapsed().as_millis_f32();
+            let dt = start.elapsed().as_secs_f32() * 1000.0;
             if dt > time + 0.01 {
                 let message = format!(
                     "command {:?} took {}ms while being profiled as {}ms",
