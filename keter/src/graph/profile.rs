@@ -74,14 +74,17 @@ impl Profiler {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn record(&mut self, timings: Vec<(String, f32)>) {
+    pub fn record_frames(&mut self, timings: Vec<(String, f32)>, frames: u64) {
         let mut total_time = 0.0;
         for (name, time) in timings {
             self.timings.entry(name).or_default().push(time as f64);
             total_time += time as f64;
         }
         self.total_time += total_time;
-        self.total_frames += 1;
+        self.total_frames += frames;
+    }
+    pub fn record(&mut self, timings: Vec<(String, f32)>) {
+        self.record_frames(timings, 1)
     }
     pub fn reset(&mut self) {
         self.total_time = 0.0;

@@ -172,6 +172,7 @@ impl<'a> ComputeGraph<'a> {
             .collect()
     }
 
+    // destroys the command nodes.
     fn commands_order(&mut self) -> Vec<CommandNode<'a>> {
         let order = self.order();
         let mut commands = std::mem::take(&mut self.commands)
