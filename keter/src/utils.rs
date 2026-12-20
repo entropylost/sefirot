@@ -6,7 +6,7 @@ use luisa_compute::lang::types::AtomicRef;
 use num_traits::Float;
 use parking_lot::Mutex;
 
-use crate::graph::NodeConfigs;
+use crate::graph::Node;
 use crate::prelude::*;
 
 /// A struct that runs a given function upon drop.
@@ -45,13 +45,13 @@ impl<V: Value> Singleton<V> {
     pub fn new_uninit() -> Self {
         Self(DEVICE.create_buffer::<V>(1))
     }
-    pub fn write_host(&self, value: V) -> NodeConfigs<'static>
+    pub fn write_host(&self, value: V) -> Node
     where
         V: Send,
     {
         self.0.copy_from_vec(vec![value])
     }
-    pub fn read_to(&self, dst: &Arc<Mutex<V>>) -> NodeConfigs<'static>
+    pub fn read_to(&self, dst: &Arc<Mutex<V>>) -> Node
     where
         V: Send,
     {

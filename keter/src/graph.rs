@@ -1,10 +1,14 @@
-use std::fmt::Debug;
-use std::sync::SyncView;
+//! A linear list of GPU commands, grouped into named sections.
+//!
+//! Commands run in the order they are pushed. The section a command belongs to is decided by the
+//! [`CommandTreeView`] it is pushed through, so every command is attributed to a section whether or
+//! not it has a name. Once executed, a tree can be given to a [`Profiler`](profile::Profiler).
 
-use petgraph::algo::toposort;
-use petgraph::dot::Dot;
-use petgraph::graphmap::DiGraphMap;
-use petgraph::Direction;
+use std::ops::AddAssign;
+use std::panic::Location;
+use std::sync::SyncView;
+use std::time::{Duration, Instant};
+
 use static_assertions::assert_impl_all;
 
 use crate::prelude::*;
@@ -13,670 +17,354 @@ use crate::utils::FnRelease;
 pub mod copy;
 pub use copy::CopyExt;
 pub mod profile;
+mod record;
+#[cfg(feature = "trace")]
+mod timing;
 
-pub fn dot_graph(compute: &ComputeGraph<'_>, graph: &DiGraphMap<NodeHandle, ()>) -> String {
-    struct StrDbg(String);
-    impl Debug for StrDbg {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "{}", self.0)
-        }
-    }
+use record::{NodeId, Origin, Record};
 
-    struct NoDbg;
-    impl Debug for NoDbg {
-        fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            Ok(())
-        }
-    }
+/// Something which is dropped once the commands it was pushed with have finished.
+pub type Release = SyncView<Box<dyn Send>>;
 
-    let graph = graph.clone().into_graph::<u32>().map(
-        |_, n| {
-            let mut s = compute.name_of(*n).to_string();
-            s.truncate(30);
-            StrDbg(s)
-        },
-        |_, _| NoDbg,
-    );
-
-    format!("{:?}", Dot::new(&graph))
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum NodeHandle {
-    Container(usize),
-    Command(usize),
-}
-
-pub struct CommandNode<'a> {
-    pub command: SyncView<Command<'a, 'a>>,
-    pub debug_name: String,
-}
-impl Debug for CommandNode<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "CommandNode {{ debug_name: {:?}, .. }}", self.debug_name)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ContainerNode {
-    pub debug_name: String,
-}
-
-#[derive(Default)]
-pub struct ComputeGraph<'a> {
-    commands: Vec<CommandNode<'a>>,
-    containers: Vec<ContainerNode>,
-    hierarchy: DiGraphMap<NodeHandle, ()>,
-    dependency: DiGraphMap<NodeHandle, ()>,
-    // Resources to be released after the graph is executed.
-    release: Vec<SyncView<Box<dyn Send>>>,
-}
-assert_impl_all!(ComputeGraph: Send, Sync);
-impl Debug for ComputeGraph<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ComputeGraph")
-            .field("commands", &self.commands)
-            .field("containers", &self.containers)
-            .field("hierarchy", &self.hierarchy)
-            .field("dependency", &self.dependency)
-            .finish()
-    }
-}
-impl Clone for ComputeGraph<'_> {
-    fn clone(&self) -> Self {
-        assert!(self.commands.is_empty());
-        assert!(self.release.is_empty());
-        Self {
-            commands: Vec::new(),
-            containers: self.containers.clone(),
-            hierarchy: self.hierarchy.clone(),
-            dependency: self.dependency.clone(),
-            release: Vec::new(),
-        }
-    }
-}
-impl<'a> ComputeGraph<'a> {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn set_dependency(&mut self, dependency: DiGraphMap<NodeHandle, ()>) {
-        self.dependency = dependency;
-    }
-    pub fn set_hierarchy(&mut self, hierarchy: DiGraphMap<NodeHandle, ()>) {
-        self.hierarchy = hierarchy;
-    }
-
-    pub fn dependency(&self) -> &DiGraphMap<NodeHandle, ()> {
-        &self.dependency
-    }
-    pub fn hierarchy(&self) -> &DiGraphMap<NodeHandle, ()> {
-        &self.hierarchy
-    }
-
-    fn order(&self) -> Vec<NodeHandle> {
-        let mut dependency = self.dependency.clone();
-        let mut hierarchy = self.hierarchy.clone();
-
-        let mut next_fence = self.containers.len();
-
-        for id in 0..self.containers.len() {
-            let node = NodeHandle::Container(id);
-            let before = NodeHandle::Container(next_fence);
-            next_fence += 1;
-            let after = NodeHandle::Container(next_fence);
-            next_fence += 1;
-
-            dependency.add_edge(before, after, ());
-
-            for child in hierarchy
-                .neighbors_directed(node, Direction::Outgoing)
-                .collect::<Vec<_>>()
-            {
-                dependency.add_edge(before, child, ());
-                dependency.add_edge(child, after, ());
-            }
-            for parent in hierarchy
-                .neighbors_directed(node, Direction::Incoming)
-                .collect::<Vec<_>>()
-            {
-                hierarchy.add_edge(parent, before, ());
-                hierarchy.add_edge(parent, after, ());
-            }
-
-            for next in dependency
-                .neighbors_directed(node, Direction::Outgoing)
-                .collect::<Vec<_>>()
-            {
-                dependency.add_edge(after, next, ());
-            }
-            for prev in dependency
-                .neighbors_directed(node, Direction::Incoming)
-                .collect::<Vec<_>>()
-            {
-                dependency.add_edge(prev, before, ());
-            }
-
-            dependency.remove_node(node);
-            hierarchy.remove_node(node);
-        }
-
-        for command in 0..self.commands.len() {
-            dependency.add_node(NodeHandle::Command(command));
-        }
-
-        toposort(&dependency, None)
-            .expect("Compute graph is cyclic.")
-            .into_iter()
-            .filter(|node| matches!(node, NodeHandle::Command(_)))
-            .collect()
-    }
-
-    // destroys the command nodes.
-    fn commands_order(&mut self) -> Vec<CommandNode<'a>> {
-        let order = self.order();
-        let mut commands = std::mem::take(&mut self.commands)
-            .into_iter()
-            .map(Some)
-            .collect::<Vec<_>>();
-        order
-            .into_iter()
-            .map(|handle| {
-                let NodeHandle::Command(idx) = handle else {
-                    panic!("Order should only produce command nodes.");
-                };
-                commands[idx]
-                    .take()
-                    .expect("Cannot have duplicate commands.")
-            })
-            .collect::<Vec<_>>()
-    }
-
-    // TODO: This currently does not parallelize anything.
-    /// Consumes the graph, executing it.
-    pub fn execute_in(&mut self, scope: &Scope) {
-        let mut this = std::mem::replace(self, Self::new());
-
-        let commands = this.commands_order();
-        scope.submit_with_callback(commands.into_iter().map(|c| c.command.into_inner()), || {
-            drop(this.release);
-        });
-    }
-
-    pub fn execute(&mut self) {
-        let sc = DEVICE.default_stream().scope();
-        self.execute_in(&sc);
-        sc.detach();
-    }
-    pub fn execute_blocking(&mut self) {
-        self.execute_in(&DEVICE.default_stream().scope());
-    }
-
-    /// Executes the graph without parallelism, printing debug information.
-    #[cfg(feature = "debug")]
-    pub fn execute_dbg(&mut self) {
-        use tracing::info;
-
-        let mut this = std::mem::replace(self, Self::new());
-
-        let commands = this.commands_order();
-        for command in commands {
-            info!("Executing {:?}", command.debug_name);
-            let scope = DEVICE.default_stream().scope();
-            scope.submit(std::iter::once(command.command.into_inner()));
-        }
-    }
-
-    #[cfg(feature = "trace")]
-    pub fn execute_timed(&mut self) -> Vec<(String, f32)> {
-        use std::ptr;
-
-        use cuda_device_sys::*;
-
-        let mut this = std::mem::replace(self, Self::new());
-
-        let mut timings = vec![];
-
-        let stream = DEVICE.default_stream().native_handle() as CUstream;
-
-        let mut context: CUcontext =
-            unsafe { std::mem::transmute::<*mut _, CUcontext>(DEVICE.native_handle()) };
-
-        unsafe {
-            assert_eq!(cuCtxPushCurrent_v2(context), 0);
-        }
-
-        let mut start: CUevent = ptr::null_mut();
-        let mut end: CUevent = ptr::null_mut();
-
-        unsafe {
-            assert_eq!(cuEventCreate(&mut start as *mut CUevent, 0), 0);
-            assert_eq!(cuEventCreate(&mut end as *mut CUevent, 0), 0);
-        }
-
-        let commands = this.commands_order();
-        for command in commands {
-            unsafe {
-                assert_eq!(cuEventRecord(start, stream), 0);
-            }
-
-            let scope = DEVICE.default_stream().scope();
-            scope.submit(std::iter::once(command.command.into_inner()));
-
-            let mut elapsed_time: f32 = 0.0;
-
-            unsafe {
-                assert_eq!(cuEventRecord(end, stream), 0);
-                assert_eq!(cuEventSynchronize(end), 0);
-                assert_eq!(
-                    cuEventElapsedTime_v2(&mut elapsed_time as *mut f32, start, end),
-                    0
-                );
-            }
-            timings.push((command.debug_name, elapsed_time));
-        }
-
-        unsafe {
-            assert_eq!(cuEventDestroy_v2(start), 0);
-            assert_eq!(cuEventDestroy_v2(end), 0);
-            assert_eq!(cuCtxPopCurrent_v2(&mut context as *mut CUcontext), 0);
-        }
-
-        timings
-    }
-    #[cfg(feature = "trace")]
-    pub fn execute_trace(&mut self) {
-        let timings = self.execute_timed();
-
-        let _guard = tracing::info_span!("graph timings").entered();
-
-        for (name, time) in timings {
-            let start = std::time::Instant::now();
-            let _guard = tracing::info_span!("command", name).entered();
-            while start.elapsed().as_secs_f32() * 1000.0 < time {
-                std::hint::spin_loop();
-            }
-            let dt = start.elapsed().as_secs_f32() * 1000.0;
-            if dt > time + 0.01 {
-                let message = format!(
-                    "command {:?} took {}ms while being profiled as {}ms",
-                    name, time, dt
-                );
-                tracing::warn!(name:"overrun", message);
-            }
-        }
-    }
-
-    pub fn clear(&mut self) {
-        *self = Self::new();
-    }
-
-    fn set_debug(&mut self, handle: NodeHandle, name: String) {
-        match handle {
-            NodeHandle::Container(idx) => {
-                self.containers[idx].debug_name = name;
-            }
-            NodeHandle::Command(idx) => {
-                self.commands[idx].debug_name = name;
-            }
-        }
-    }
-
-    fn add_nodes(&mut self, cfg: &mut NodeConfigs<'a>) {
-        cfg.foreach(&mut |cfg, _| {
-            if let NodeConfigs::Single { config, .. } = cfg {
-                let handle = config.handle.unwrap_or_else(|| {
-                    if let Some(command) = config.command.take() {
-                        let handle = NodeHandle::Command(self.commands.len());
-                        self.commands.push(CommandNode {
-                            command: SyncView::new(command),
-                            debug_name: String::new(),
-                        });
-                        handle
-                    } else {
-                        let handle = NodeHandle::Container(self.containers.len());
-                        self.containers.push(ContainerNode {
-                            debug_name: String::new(),
-                        });
-                        handle
-                    }
-                });
-                config.handle = Some(handle);
-                if let Some(name) = config.debug_name.take() {
-                    self.set_debug(handle, name);
-                }
-                if let Some(release) = config.release.take() {
-                    self.release.push(release);
-                }
-            }
-        });
-        cfg.foreach(&mut |cfg, _| {
-            cfg.constraints_mut()
-                .iter_mut()
-                .for_each(|(_, target)| self.add_nodes(target));
-        });
-    }
-    fn add_constraints(&mut self, cfg: &mut NodeConfigs<'a>) -> Vec<NodeHandle> {
-        cfg.foreach(&mut |cfg, children: Vec<Vec<NodeHandle>>| {
-            if let NodeConfigs::Multiple { chain: true, .. } = cfg {
-                for window in children.windows(2) {
-                    for &node in &window[0] {
-                        for &target in &window[1] {
-                            self.dependency.add_edge(node, target, ());
-                        }
-                    }
-                }
-            }
-            let nodes = if let NodeConfigs::Single {
-                config: SingleConfig { handle, .. },
-                ..
-            } = cfg
-            {
-                vec![handle.unwrap()]
-            } else {
-                children.into_iter().flatten().collect()
-            };
-            cfg.constraints_mut()
-                .iter_mut()
-                .for_each(|(constraint, target)| {
-                    let targets = self.add_constraints(target);
-                    for &node in &nodes {
-                        for &target in &targets {
-                            match constraint {
-                                Constraint::Before => self.dependency.add_edge(node, target, ()),
-                                Constraint::After => self.dependency.add_edge(target, node, ()),
-                                Constraint::Contains => self.hierarchy.add_edge(node, target, ()),
-                                Constraint::Within => self.hierarchy.add_edge(target, node, ()),
-                            };
-                        }
-                    }
-                });
-            nodes
-        })
-    }
-    pub fn add_handles(&mut self, cfg: impl AsNodes<'a>) -> Vec<NodeHandle> {
-        let mut cfg = cfg.into_node_configs();
-        self.add_nodes(&mut cfg);
-        self.add_constraints(&mut cfg)
-    }
-    pub fn add_single(&mut self, cfg: impl AsNodes<'a>) -> NodeHandle {
-        let mut cfg = cfg.into_node_configs();
-        self.add_nodes(&mut cfg);
-        let nodes = self.add_constraints(&mut cfg);
-        assert_eq!(nodes.len(), 1);
-        nodes[0]
-    }
-    pub fn add(&mut self, cfg: impl AsNodes<'a>) -> &mut Self {
-        let mut cfg = cfg.into_node_configs();
-        self.add_nodes(&mut cfg);
-        self.add_constraints(&mut cfg);
-        self
-    }
-
-    pub fn name_of(&self, handle: NodeHandle) -> &str {
-        match handle {
-            NodeHandle::Container(idx) => self
-                .containers
-                .get(idx)
-                .map(|x| &*x.debug_name)
-                .unwrap_or(""),
-            NodeHandle::Command(idx) => {
-                self.commands.get(idx).map(|x| &*x.debug_name).unwrap_or("")
-            }
-        }
-    }
-}
-
-pub enum Constraint {
-    Before,
-    After,
-    Contains,
-    Within,
-}
-
-#[derive(Default)]
-pub struct SingleConfig<'a> {
-    pub handle: Option<NodeHandle>,
-    pub debug_name: Option<String>,
-    pub command: Option<Command<'a, 'a>>,
-    pub release: Option<SyncView<Box<dyn Send>>>,
-}
-
-#[must_use]
-pub enum NodeConfigs<'a> {
-    Single {
-        config: SingleConfig<'a>,
-        constraints: Vec<(Constraint, NodeConfigs<'a>)>,
+/// Commands which have not been pushed to a [`CommandTree`] yet.
+#[must_use = "nodes do nothing until they are executed or pushed to a `CommandTree`"]
+pub enum Node {
+    Section {
+        /// Unnamed sections are merged into the section they are pushed to.
+        name: Option<String>,
+        children: Vec<Node>,
+        release: Vec<Release>,
+        /// See [`AsNode::exclude`]. This applies to everything in the section.
+        exclude: bool,
     },
-    Multiple {
-        configs: Vec<NodeConfigs<'a>>,
-        chain: bool,
-        constraints: Vec<(Constraint, NodeConfigs<'a>)>,
+    Command {
+        name: Option<String>,
+        command: Command<'static, 'static>,
+        release: Vec<Release>,
+        /// See [`AsNode::exclude`].
+        exclude: bool,
     },
 }
-impl<'a> Default for NodeConfigs<'a> {
-    fn default() -> Self {
-        NodeConfigs::Single {
-            config: Default::default(),
-            constraints: Vec::new(),
-        }
-    }
-}
-impl<'a> NodeConfigs<'a> {
-    fn add_constraint(&mut self, constraint: Constraint, target: NodeConfigs<'a>) {
-        self.constraints_mut().push((constraint, target));
-    }
-    fn constraints_mut(&mut self) -> &mut Vec<(Constraint, NodeConfigs<'a>)> {
-        match self {
-            NodeConfigs::Single { constraints, .. } => constraints,
-            NodeConfigs::Multiple { constraints, .. } => constraints,
-        }
-    }
-    fn foreach<T>(&mut self, f: &mut impl FnMut(&mut NodeConfigs<'a>, Vec<T>) -> T) -> T {
-        let mut accum = vec![];
-        if let NodeConfigs::Multiple { configs, .. } = self {
-            for cfg in configs {
-                accum.push(cfg.foreach(f));
-            }
-        }
-        f(self, accum)
-    }
-}
 
-pub trait AsNodesStatic: AsNodes<'static> {}
-impl<X> AsNodesStatic for X where X: AsNodes<'static> {}
+pub trait AsNode: Sized {
+    fn into_node(self) -> Node;
 
-pub trait AsNodes<'a>: Sized {
-    fn into_node_configs(self) -> NodeConfigs<'a>;
-    fn before(self, other: impl AsNodes<'a>) -> NodeConfigs<'a> {
-        let mut cfg = self.into_node_configs();
-        cfg.add_constraint(Constraint::Before, other.into_node_configs());
-        cfg
+    /// Names a command, or turns a tuple or `Vec` into a named section.
+    /// Replaces the existing name if there is one.
+    fn name(self, name: impl AsRef<str>) -> Node {
+        let mut node = self.into_node();
+        let (Node::Section { name: slot, .. } | Node::Command { name: slot, .. }) = &mut node;
+        *slot = Some(name.as_ref().to_string());
+        node
     }
-    fn after(self, other: impl AsNodes<'a>) -> NodeConfigs<'a> {
-        let mut cfg = self.into_node_configs();
-        cfg.add_constraint(Constraint::After, other.into_node_configs());
-        cfg
+    /// Leaves the commands out of profiles. They still run in the same place, but they are not
+    /// listed and their time is not part of any section or of the frame.
+    fn exclude(self) -> Node {
+        let mut node = self.into_node();
+        let (Node::Section { exclude, .. } | Node::Command { exclude, .. }) = &mut node;
+        *exclude = true;
+        node
     }
-    fn contains(self, other: impl AsNodes<'a>) -> NodeConfigs<'a> {
-        let mut cfg = self.into_node_configs();
-        cfg.add_constraint(Constraint::Contains, other.into_node_configs());
-        cfg
+    /// Keeps `release` alive until the commands have finished.
+    fn release(self, release: impl Send + 'static) -> Node {
+        let mut node = self.into_node();
+        let (Node::Section { release: list, .. } | Node::Command { release: list, .. }) = &mut node;
+        list.push(SyncView::new(Box::new(release)));
+        node
     }
-    fn within(self, other: impl AsNodes<'a>) -> NodeConfigs<'a> {
-        let mut cfg = self.into_node_configs();
-        cfg.add_constraint(Constraint::Within, other.into_node_configs());
-        cfg
-    }
-    fn chain(self) -> NodeConfigs<'a> {
-        let mut cfg = self.into_node_configs();
-        let NodeConfigs::Multiple { chain, .. } = &mut cfg else {
-            return cfg;
-        };
-        *chain = true;
-        cfg
-    }
-    fn debug(self, name: impl AsRef<str>) -> NodeConfigs<'a> {
-        let mut cfg = self.into_node_configs();
-        match &mut cfg {
-            NodeConfigs::Single {
-                config: SingleConfig { debug_name, .. },
-                ..
-            } => {
-                *debug_name = Some(name.as_ref().to_string());
-            }
-            NodeConfigs::Multiple { configs, .. } => {
-                for (i, cfg) in configs.iter_mut().enumerate() {
-                    take_mut::take(cfg, |cfg| cfg.debug(format!("{}[{}]", name.as_ref(), i)));
-                }
-            }
-        }
-        cfg
-    }
-    fn release(self, release: impl Send + 'static) -> NodeConfigs<'a> {
-        let mut cfg = self.into_node_configs();
-        let NodeConfigs::Single {
-            config: SingleConfig {
-                release: r @ None, ..
-            },
-            ..
-        } = &mut cfg
-        else {
-            panic!("Cannot release a tuple node.");
-        };
-        *r = Some(SyncView::new(Box::new(release)));
-        cfg
-    }
-    fn release_fn(self, release: impl FnOnce() + Send + 'static) -> NodeConfigs<'a> {
+    /// Calls `release` once the commands have finished.
+    fn release_fn(self, release: impl FnOnce() + Send + 'static) -> Node {
         self.release(FnRelease::new(release))
     }
+    #[track_caller]
     fn execute(self) {
-        let mut graph = ComputeGraph::new();
-        graph.add(self);
-        graph.execute();
+        let mut tree = CommandTree::new();
+        tree += self;
+        tree.execute();
     }
+    #[track_caller]
     fn execute_blocking(self) {
-        let mut graph = ComputeGraph::new();
-        graph.add(self);
-        graph.execute_blocking();
-    }
-    fn execute_in(self, scope: &Scope) {
-        let mut graph = ComputeGraph::new();
-        graph.add(self);
-        graph.execute_in(scope);
-    }
-    #[cfg(feature = "debug")]
-    fn execute_dbg(self) {
-        let mut graph = ComputeGraph::new();
-        graph.add(self);
-        graph.execute_dbg();
-    }
-    #[cfg(feature = "trace")]
-    fn execute_timed(self) -> Vec<(String, f32)> {
-        let mut graph = ComputeGraph::new();
-        graph.add(self);
-        graph.execute_timed()
-    }
-    #[cfg(feature = "trace")]
-    fn execute_trace(self) {
-        let mut graph = ComputeGraph::new();
-        graph.add(self);
-        graph.execute_trace();
+        let mut tree = CommandTree::new();
+        tree += self;
+        tree.execute_blocking();
     }
 }
-impl<'a> AsNodes<'a> for NodeConfigs<'a> {
-    fn into_node_configs(self) -> NodeConfigs<'a> {
+impl AsNode for Node {
+    fn into_node(self) -> Node {
         self
     }
 }
-impl<'a, X> AsNodes<'a> for Option<X>
-where
-    X: AsNodes<'a>,
-{
-    fn into_node_configs(self) -> NodeConfigs<'a> {
-        self.map_or_else(NodeConfigs::default, |x| x.into_node_configs())
-    }
-}
-impl<'a> AsNodes<'a> for Command<'a, 'a> {
-    fn into_node_configs(self) -> NodeConfigs<'a> {
-        NodeConfigs::Single {
-            config: SingleConfig {
-                command: Some(self),
-                ..Default::default()
-            },
-            constraints: Vec::new(),
+impl AsNode for Command<'static, 'static> {
+    fn into_node(self) -> Node {
+        Node::Command {
+            name: None,
+            command: self,
+            release: Vec::new(),
+            exclude: false,
         }
     }
 }
-impl<'a> AsNodes<'a> for NodeHandle {
-    fn into_node_configs(self) -> NodeConfigs<'a> {
-        NodeConfigs::Single {
-            config: SingleConfig {
-                handle: Some(self),
-                ..Default::default()
-            },
-            constraints: Vec::new(),
-        }
+impl<X: AsNode> AsNode for Option<X> {
+    fn into_node(self) -> Node {
+        unnamed_section(self.into_iter().map(X::into_node).collect())
+    }
+}
+impl<X: AsNode> AsNode for Vec<X> {
+    fn into_node(self) -> Node {
+        unnamed_section(self.into_iter().map(X::into_node).collect())
     }
 }
 
-impl<'a, X> AsNodes<'a> for Vec<X>
-where
-    X: AsNodes<'a>,
-{
-    fn into_node_configs(self) -> NodeConfigs<'a> {
-        NodeConfigs::Multiple {
-            configs: self.into_iter().map(|x| x.into_node_configs()).collect(),
-            chain: false,
-            constraints: Vec::new(),
-        }
+fn unnamed_section(children: Vec<Node>) -> Node {
+    Node::Section {
+        name: None,
+        children,
+        release: Vec::new(),
+        exclude: false,
     }
 }
 
-impl<'a> AsNodes<'a> for String {
-    fn into_node_configs(self) -> NodeConfigs<'a> {
-        NodeConfigs::Single {
-            config: SingleConfig {
-                debug_name: Some(self),
-                ..Default::default()
-            },
-            constraints: Vec::new(),
-        }
-    }
-}
-impl<'a> AsNodes<'a> for &str {
-    fn into_node_configs(self) -> NodeConfigs<'a> {
-        NodeConfigs::Single {
-            config: SingleConfig {
-                debug_name: Some(self.to_string()),
-                ..Default::default()
-            },
-            constraints: Vec::new(),
-        }
-    }
-}
-
-macro_rules! impl_tuple_cfgs {
+macro_rules! impl_tuple_node {
     () => {};
-    ($($Sn:ident),*) => {
+    ($S1:ident $(, $Sn:ident)*) => {
         #[allow(non_snake_case)]
-        impl<'a, $($Sn),*> AsNodes<'a> for ($($Sn,)*)
-        where
-            $($Sn: AsNodes<'a>),*
-        {
-            fn into_node_configs(self) -> NodeConfigs<'a> {
-                let ($($Sn,)*) = self;
-                NodeConfigs::Multiple {
-                    configs: vec![$($Sn.into_node_configs()),*],
-                    chain: false,
-                    constraints: Vec::new(),
-                }
+        impl<$S1: AsNode $(, $Sn: AsNode)*> AsNode for ($S1, $($Sn,)*) {
+            fn into_node(self) -> Node {
+                let ($S1, $($Sn,)*) = self;
+                unnamed_section(vec![$S1.into_node() $(, $Sn.into_node())*])
             }
         }
-        impl_tuple_cfgs!(@ $($Sn),*);
-    };
-    (@ $S1:ident $(, $Sn:ident)*) => {
-        impl_tuple_cfgs!($($Sn),*);
+        impl_tuple_node!($($Sn),*);
     };
 }
-impl_tuple_cfgs!(S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15);
+impl_tuple_node!(S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15);
+
+/// Commands grouped by frame and section, in the order they run.
+///
+/// Pushing to the tree directly adds to the root section of the current frame.
+pub struct CommandTree {
+    record: Record,
+    /// The id is `None` for commands which are excluded from profiles.
+    pending: Vec<(Option<NodeId>, SyncView<Command<'static, 'static>>)>,
+    releases: Vec<Release>,
+    timed: bool,
+    started: Instant,
+    last_execute: Option<Instant>,
+}
+assert_impl_all!(CommandTree: Send, Sync);
+
+impl Default for CommandTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CommandTree {
+    pub fn new() -> Self {
+        Self {
+            record: Record::new(),
+            pending: Vec::new(),
+            releases: Vec::new(),
+            timed: false,
+            started: Instant::now(),
+            last_execute: None,
+        }
+    }
+    /// Whether to time each command. This makes every execute blocking.
+    ///
+    /// Does nothing unless the `trace` feature is enabled.
+    pub fn timed(mut self, timed: bool) -> Self {
+        self.timed = timed && cfg!(feature = "trace");
+        self
+    }
+
+    /// The root section of the current frame.
+    pub fn root(&mut self) -> CommandTreeView<'_> {
+        let section = self.record.root();
+        CommandTreeView {
+            tree: self,
+            section,
+        }
+    }
+    /// Starts a new frame. This does not execute anything.
+    pub fn finish_frame(&mut self) {
+        self.record.finish_frame();
+    }
+    /// Whether nothing has been pushed to the current frame.
+    pub fn is_frame_empty(&self) -> bool {
+        self.record.is_frame_empty()
+    }
+
+    /// See [`CommandTreeView::section`].
+    pub fn section(&mut self, name: impl AsRef<str>) -> CommandTreeView<'_> {
+        let section = self.record.add_section(self.record.root(), name.as_ref());
+        CommandTreeView {
+            tree: self,
+            section,
+        }
+    }
+    /// See [`CommandTreeView::execute`].
+    pub fn execute(&mut self) {
+        self.submit(false);
+    }
+    /// See [`CommandTreeView::execute_blocking`].
+    pub fn execute_blocking(&mut self) {
+        self.submit(true);
+    }
+
+    fn insert(
+        &mut self,
+        parent: NodeId,
+        node: Node,
+        location: &'static Location<'static>,
+        index: &mut u32,
+        excluded: bool,
+    ) {
+        match node {
+            Node::Section {
+                name,
+                children,
+                release,
+                exclude,
+            } => {
+                let excluded = excluded || exclude;
+                let id = match name {
+                    Some(name) if !excluded => self.record.add_section(parent, &name),
+                    _ => parent,
+                };
+                for child in children {
+                    self.insert(id, child, location, index, excluded);
+                }
+                self.releases.extend(release);
+            }
+            Node::Command {
+                name,
+                command,
+                release,
+                exclude,
+            } => {
+                // The index still counts excluded commands, so that excluding one does not rename
+                // the others.
+                let index = std::mem::replace(index, *index + 1);
+                if excluded || exclude {
+                    self.pending.push((None, SyncView::new(command)));
+                    self.releases.extend(release);
+                    return;
+                }
+                let origin = Origin {
+                    location,
+                    index,
+                    description: if self.timed {
+                        describe(&command)
+                    } else {
+                        String::new()
+                    },
+                };
+                let id = self.record.add_command(parent, name, origin);
+                self.pending.push((Some(id), SyncView::new(command)));
+                self.releases.extend(release);
+            }
+        }
+    }
+
+    fn submit(&mut self, blocking: bool) {
+        let pending = std::mem::take(&mut self.pending);
+        let releases = std::mem::take(&mut self.releases);
+
+        #[cfg(feature = "trace")]
+        if self.timed {
+            let (ids, commands): (Vec<_>, Vec<_>) = pending
+                .into_iter()
+                .map(|(id, command)| (id, command.into_inner()))
+                .unzip();
+            let times = timing::execute_timed(commands);
+            drop(releases);
+            for (id, time) in ids.into_iter().zip(times) {
+                if let Some(id) = id {
+                    self.record.set_time(id, time);
+                }
+            }
+            self.last_execute = Some(Instant::now());
+            return;
+        }
+
+        let scope = DEVICE.default_stream().scope();
+        // The releases can hold locks which the caller is about to take, so they must not stay in
+        // the tree.
+        scope.submit_with_callback(
+            pending.into_iter().map(|(_, command)| command.into_inner()),
+            move || drop(releases),
+        );
+        if blocking {
+            drop(scope);
+        } else {
+            scope.detach();
+        }
+        self.last_execute = Some(Instant::now());
+    }
+
+    /// Time from creating the tree to the end of the last execute.
+    fn host_time(&self) -> Duration {
+        self.last_execute
+            .map_or(Duration::ZERO, |end| end - self.started)
+    }
+}
+impl<T: AsNode> AddAssign<T> for CommandTree {
+    #[track_caller]
+    fn add_assign(&mut self, rhs: T) {
+        let root = self.record.root();
+        self.insert(root, rhs.into_node(), Location::caller(), &mut 0, false);
+    }
+}
+impl Drop for CommandTree {
+    fn drop(&mut self) {
+        if !self.pending.is_empty() && !std::thread::panicking() {
+            eprintln!(
+                "warning: dropped a `CommandTree` with {} commands that were never executed",
+                self.pending.len()
+            );
+        }
+    }
+}
+
+fn describe(command: &Command<'static, 'static>) -> String {
+    format!("{command:?}")
+}
+
+/// A section of a [`CommandTree`]. Everything pushed to it belongs to that section.
+#[must_use = "commands must be pushed to the returned view to be part of the section"]
+pub struct CommandTreeView<'t> {
+    tree: &'t mut CommandTree,
+    section: NodeId,
+}
+impl CommandTreeView<'_> {
+    /// Opens a section within this one.
+    pub fn section(&mut self, name: impl AsRef<str>) -> CommandTreeView<'_> {
+        let section = self.tree.record.add_section(self.section, name.as_ref());
+        CommandTreeView {
+            tree: self.tree,
+            section,
+        }
+    }
+    /// Runs all pending commands in the tree, including those outside of this section.
+    pub fn execute(&mut self) {
+        self.tree.submit(false);
+    }
+    /// Runs all pending commands in the tree, including those outside of this section, and waits
+    /// for them to finish.
+    pub fn execute_blocking(&mut self) {
+        self.tree.submit(true);
+    }
+}
+impl<T: AsNode> AddAssign<T> for CommandTreeView<'_> {
+    #[track_caller]
+    fn add_assign(&mut self, rhs: T) {
+        self.tree.insert(
+            self.section,
+            rhs.into_node(),
+            Location::caller(),
+            &mut 0,
+            false,
+        );
+    }
+}

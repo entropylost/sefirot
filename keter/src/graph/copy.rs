@@ -61,22 +61,22 @@ impl<const N: usize, T: Send + Sync + 'static> LockSlice<T> for Arc<RwLock<[T; N
 }
 
 pub trait CopyExt<T: Value + Send> {
-    fn copy_to_shared(&self, dst: &impl LockSlice<T>) -> NodeConfigs<'static>;
-    fn copy_from_shared(&self, src: &impl LockSlice<T>) -> NodeConfigs<'static>;
-    fn copy_from_vec(&self, src: Vec<T>) -> NodeConfigs<'static> {
+    fn copy_to_shared(&self, dst: &impl LockSlice<T>) -> Node;
+    fn copy_from_shared(&self, src: &impl LockSlice<T>) -> Node;
+    fn copy_from_vec(&self, src: Vec<T>) -> Node {
         let src = Arc::new(Mutex::new(src));
         self.copy_from_shared(&src)
     }
 }
 impl<T: Value + Send> CopyExt<T> for BufferView<T> {
-    fn copy_to_shared(&self, dst: &impl LockSlice<T>) -> NodeConfigs<'static> {
+    fn copy_to_shared(&self, dst: &impl LockSlice<T>) -> Node {
         let src = self.clone();
         let mut guard = dst.lock_arc();
         let dst =
             unsafe { std::mem::transmute::<&mut [T], &'static mut [T]>(guard.get_slice_mut()) };
         src.copy_to_async(dst).release(guard)
     }
-    fn copy_from_shared(&self, src: &impl LockSlice<T>) -> NodeConfigs<'static> {
+    fn copy_from_shared(&self, src: &impl LockSlice<T>) -> Node {
         let dst = self.clone();
         let mut guard = src.lock_arc();
         let src =
@@ -85,14 +85,14 @@ impl<T: Value + Send> CopyExt<T> for BufferView<T> {
     }
 }
 impl<T: StorageTexel<U> + Value + Send, U: IoTexel> CopyExt<T> for Tex2dView<U> {
-    fn copy_to_shared(&self, dst: &impl LockSlice<T>) -> NodeConfigs<'static> {
+    fn copy_to_shared(&self, dst: &impl LockSlice<T>) -> Node {
         let src = self.clone();
         let mut guard = dst.lock_arc();
         let dst =
             unsafe { std::mem::transmute::<&mut [T], &'static mut [T]>(guard.get_slice_mut()) };
         src.copy_to_async(dst).release(guard)
     }
-    fn copy_from_shared(&self, src: &impl LockSlice<T>) -> NodeConfigs<'static> {
+    fn copy_from_shared(&self, src: &impl LockSlice<T>) -> Node {
         let dst = self.clone();
         let mut guard = src.lock_arc();
         let src =
@@ -101,14 +101,14 @@ impl<T: StorageTexel<U> + Value + Send, U: IoTexel> CopyExt<T> for Tex2dView<U> 
     }
 }
 impl<T: StorageTexel<U> + Value + Send, U: IoTexel> CopyExt<T> for Tex3dView<U> {
-    fn copy_to_shared(&self, dst: &impl LockSlice<T>) -> NodeConfigs<'static> {
+    fn copy_to_shared(&self, dst: &impl LockSlice<T>) -> Node {
         let src = self.clone();
         let mut guard = dst.lock_arc();
         let dst =
             unsafe { std::mem::transmute::<&mut [T], &'static mut [T]>(guard.get_slice_mut()) };
         src.copy_to_async(dst).release(guard)
     }
-    fn copy_from_shared(&self, src: &impl LockSlice<T>) -> NodeConfigs<'static> {
+    fn copy_from_shared(&self, src: &impl LockSlice<T>) -> Node {
         let dst = self.clone();
         let mut guard = src.lock_arc();
         let src =
@@ -117,26 +117,26 @@ impl<T: StorageTexel<U> + Value + Send, U: IoTexel> CopyExt<T> for Tex3dView<U> 
     }
 }
 impl<T: Value + Send> CopyExt<T> for Buffer<T> {
-    fn copy_to_shared(&self, dst: &impl LockSlice<T>) -> NodeConfigs<'static> {
+    fn copy_to_shared(&self, dst: &impl LockSlice<T>) -> Node {
         self.view(..).copy_to_shared(dst)
     }
-    fn copy_from_shared(&self, src: &impl LockSlice<T>) -> NodeConfigs<'static> {
+    fn copy_from_shared(&self, src: &impl LockSlice<T>) -> Node {
         self.view(..).copy_from_shared(src)
     }
 }
 impl<T: StorageTexel<U> + Value + Send, U: IoTexel> CopyExt<T> for Tex2d<U> {
-    fn copy_to_shared(&self, dst: &impl LockSlice<T>) -> NodeConfigs<'static> {
+    fn copy_to_shared(&self, dst: &impl LockSlice<T>) -> Node {
         self.view(0).copy_to_shared(dst)
     }
-    fn copy_from_shared(&self, src: &impl LockSlice<T>) -> NodeConfigs<'static> {
+    fn copy_from_shared(&self, src: &impl LockSlice<T>) -> Node {
         self.view(0).copy_from_shared(src)
     }
 }
 impl<T: StorageTexel<U> + Value + Send, U: IoTexel> CopyExt<T> for Tex3d<U> {
-    fn copy_to_shared(&self, dst: &impl LockSlice<T>) -> NodeConfigs<'static> {
+    fn copy_to_shared(&self, dst: &impl LockSlice<T>) -> Node {
         self.view(0).copy_to_shared(dst)
     }
-    fn copy_from_shared(&self, src: &impl LockSlice<T>) -> NodeConfigs<'static> {
+    fn copy_from_shared(&self, src: &impl LockSlice<T>) -> Node {
         self.view(0).copy_from_shared(src)
     }
 }

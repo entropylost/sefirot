@@ -23,7 +23,7 @@ pub mod prelude {
     pub use luisa_compute::prelude::*;
 
     pub use super::DEVICE;
-    pub use crate::graph::{AsNodes, CopyExt};
+    pub use crate::graph::{AsNode, CopyExt};
     pub use crate::pixel_storage::HasPixelStorage;
     pub use crate::utils::{Angle, Direction, Singleton};
 }

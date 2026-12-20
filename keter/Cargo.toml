@@ -6,13 +6,12 @@ edition = "2021"
 [dependencies]
 cuda_device_sys = { path = "../cuda_device_sys", optional = true }
 parking_lot = { version = "0.12.1", features = ["send_guard", "arc_lock"] }
-petgraph = "0.6.4"
-tracing = { version = "0.1.40", optional = true }
 static_assertions = "1.1.0"
 keter_macro = { path = "../keter_macro" }
-take_mut = "0.2.2"
 num-traits = "0.2.19"
 indexmap = "2.7.0"
+yansi = "1.0.1"
+colorous = "1.0.16"
 
 [dependencies.luisa_compute]
 git = "https://github.com/entropylost/luisa-compute-rs"
@@ -21,8 +20,7 @@ default-features = false
 
 [features]
 default = ["cuda", "wayland"]
-debug = ["dep:tracing"]
-trace = ["dep:tracing", "dep:cuda_device_sys"]
+trace = ["dep:cuda_device_sys"]
 glam = ["luisa_compute/glam"]
 nalgebra = ["luisa_compute/nalgebra"]
 metal = ["luisa_compute/metal"]
