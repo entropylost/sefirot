@@ -103,6 +103,9 @@ impl_dispatch!(dispatch0);
 impl_dispatch!(dispatch1, S0 arg0);
 impl_dispatch!(dispatch2, S0 arg0, S1 arg1);
 impl_dispatch!(dispatch3, S0 arg0, S1 arg1, S2 arg2);
+impl_dispatch!(dispatch4, S0 arg0, S1 arg1, S2 arg2, S3 arg3);
+impl_dispatch!(dispatch5, S0 arg0, S1 arg1, S2 arg2, S3 arg3, S4 arg4);
+impl_dispatch!(dispatch6, S0 arg0, S1 arg1, S2 arg2, S3 arg3, S4 arg4, S5 arg5);
 
 #[tracked]
 pub fn encode_morton2_16(a: Expr<Vec2<u32>>) -> Expr<u32> {
