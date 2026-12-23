@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::f32::consts::{GOLDEN_RATIO, TAU};
 use std::sync::{LazyLock, Mutex};
 
+use keter::graph::Node;
 use keter::lang::types::AtomicRef;
 use keter::lang::types::vector::{Mat3, Vec2, Vec3, Vec4};
 use keter::prelude::*;
@@ -82,43 +83,49 @@ pub fn once<T: 'static + Send + Sync, F: FnOnce() -> T>(f: F) -> &'static T {
     memo((), f)
 }
 
-pub fn dispatch0<T: Fn()>(x: T, size: [u32; 3]) -> Command<'static, 'static> {
-    once(|| DEVICE.create_kernel_async::<fn()>(&x)).dispatch_async(size)
-}
-pub fn dispatch0_blocking<T: Fn()>(x: T, size: [u32; 3]) {
-    DEVICE.default_stream().scope().submit([dispatch0(x, size)]);
+pub fn dispatch0<T: Fn()>(size: [u32; 3], x: T) -> Node {
+    once(|| DEVICE.create_kernel_async::<fn()>(&x))
+        .dispatch_async(size)
+        .into_node()
 }
 pub fn dispatch1<S0: KernelArg + AsKernelArg<Output = S0> + 'static, T: Fn(S0::Parameter)>(
-    x: T,
     size: [u32; 3],
-    arg0: S0,
-) -> Command<'static, 'static> {
-    once(|| DEVICE.create_kernel_async::<fn(S0)>(&x)).dispatch_async(size, &arg0)
-}
-pub fn dispatch1_blocking<
-    S0: KernelArg + AsKernelArg<Output = S0> + 'static,
-    T: Fn(S0::Parameter),
->(
+    arg0: &S0,
     x: T,
-    size: [u32; 3],
-    arg0: S0,
-) {
-    DEVICE
-        .default_stream()
-        .scope()
-        .submit([dispatch1(x, size, arg0)]);
+) -> Node {
+    once(|| DEVICE.create_kernel_async::<fn(S0)>(&x))
+        .dispatch_async(size, arg0)
+        .into_node()
 }
 pub fn dispatch2<
     S0: KernelArg + AsKernelArg<Output = S0> + 'static,
     S1: KernelArg + AsKernelArg<Output = S1> + 'static,
     T: Fn(S0::Parameter, S1::Parameter),
 >(
-    x: T,
     size: [u32; 3],
-    arg0: S0,
-    arg1: S1,
-) -> Command<'static, 'static> {
-    once(|| DEVICE.create_kernel_async::<fn(S0, S1)>(&x)).dispatch_async(size, &arg0, &arg1)
+    arg0: &S0,
+    arg1: &S1,
+    x: T,
+) -> Node {
+    once(|| DEVICE.create_kernel_async::<fn(S0, S1)>(&x))
+        .dispatch_async(size, arg0, arg1)
+        .into_node()
+}
+pub fn dispatch3<
+    S0: KernelArg + AsKernelArg<Output = S0> + 'static,
+    S1: KernelArg + AsKernelArg<Output = S1> + 'static,
+    S2: KernelArg + AsKernelArg<Output = S2> + 'static,
+    T: Fn(S0::Parameter, S1::Parameter, S2::Parameter),
+>(
+    size: [u32; 3],
+    arg0: &S0,
+    arg1: &S1,
+    arg2: &S2,
+    x: T,
+) -> Node {
+    once(|| DEVICE.create_kernel_async::<fn(S0, S1, S2)>(&x))
+        .dispatch_async(size, arg0, arg1, arg2)
+        .into_node()
 }
 
 #[tracked]
