@@ -83,50 +83,26 @@ pub fn once<T: 'static + Send + Sync, F: FnOnce() -> T>(f: F) -> &'static T {
     memo((), f)
 }
 
-pub fn dispatch0<T: Fn()>(size: [u32; 3], x: T) -> Node {
-    once(|| DEVICE.create_kernel_async::<fn()>(&x))
-        .dispatch_async(size)
-        .into_node()
+macro_rules! impl_dispatch {
+    ($name:ident $(, $S:ident $arg:ident)*) => {
+        pub fn $name<
+            $($S: KernelArg + AsKernelArg<Output = $S> + 'static,)*
+            T: Fn($($S::Parameter),*),
+        >(
+            size: [u32; 3],
+            $($arg: &$S,)*
+            x: T,
+        ) -> Node {
+            once(|| DEVICE.create_kernel_async::<fn($($S),*)>(&x))
+                .dispatch_async(size $(, $arg)*)
+                .into_node()
+        }
+    };
 }
-pub fn dispatch1<S0: KernelArg + AsKernelArg<Output = S0> + 'static, T: Fn(S0::Parameter)>(
-    size: [u32; 3],
-    arg0: &S0,
-    x: T,
-) -> Node {
-    once(|| DEVICE.create_kernel_async::<fn(S0)>(&x))
-        .dispatch_async(size, arg0)
-        .into_node()
-}
-pub fn dispatch2<
-    S0: KernelArg + AsKernelArg<Output = S0> + 'static,
-    S1: KernelArg + AsKernelArg<Output = S1> + 'static,
-    T: Fn(S0::Parameter, S1::Parameter),
->(
-    size: [u32; 3],
-    arg0: &S0,
-    arg1: &S1,
-    x: T,
-) -> Node {
-    once(|| DEVICE.create_kernel_async::<fn(S0, S1)>(&x))
-        .dispatch_async(size, arg0, arg1)
-        .into_node()
-}
-pub fn dispatch3<
-    S0: KernelArg + AsKernelArg<Output = S0> + 'static,
-    S1: KernelArg + AsKernelArg<Output = S1> + 'static,
-    S2: KernelArg + AsKernelArg<Output = S2> + 'static,
-    T: Fn(S0::Parameter, S1::Parameter, S2::Parameter),
->(
-    size: [u32; 3],
-    arg0: &S0,
-    arg1: &S1,
-    arg2: &S2,
-    x: T,
-) -> Node {
-    once(|| DEVICE.create_kernel_async::<fn(S0, S1, S2)>(&x))
-        .dispatch_async(size, arg0, arg1, arg2)
-        .into_node()
-}
+impl_dispatch!(dispatch0);
+impl_dispatch!(dispatch1, S0 arg0);
+impl_dispatch!(dispatch2, S0 arg0, S1 arg1);
+impl_dispatch!(dispatch3, S0 arg0, S1 arg1, S2 arg2);
 
 #[tracked]
 pub fn encode_morton2_16(a: Expr<Vec2<u32>>) -> Expr<u32> {

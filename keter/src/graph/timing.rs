@@ -12,6 +12,8 @@ unsafe impl Send for Event {}
 /// Events which are not in use. All of them belong to the context of `DEVICE`.
 static POOL: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 
+// TODO: It should be possible to do this without blocking, I think?
+
 /// Runs the commands in order, returning how long each took in milliseconds.
 ///
 /// This records an event between each pair of commands and only waits at the end, so that the
@@ -57,6 +59,9 @@ pub(super) fn execute_timed(commands: Vec<Command<'static, 'static>>) -> Vec<f32
 }
 
 #[track_caller]
-fn check<T: PartialEq<u32> + std::fmt::Debug>(result: T) {
-    assert!(result == 0, "CUDA call failed: {result:?}");
+fn check(result: CUresult) {
+    assert!(
+        result == cudaError_enum_CUDA_SUCCESS,
+        "CUDA call failed: {result:?}"
+    );
 }
